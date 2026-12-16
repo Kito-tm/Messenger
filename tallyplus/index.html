@@ -176,7 +176,7 @@
   <button id="lg-go" class="big">Sign in</button>
   <button id="lg-new" class="ghostbtn">＋ Create a new account</button>
   <div id="lg-err" class="err"></div>
-  <div id="build" style="font-size:11px;color:#4b5f70;text-align:center;margin-top:10px">build 14 · manual location on top</div>
+  <div id="build" style="font-size:11px;color:#4b5f70;text-align:center;margin-top:10px">build 15 · parcel history</div>
 </div>
 
 <!-- ---------- create account ---------- -->
@@ -511,12 +511,36 @@
     });
   }
 
-  function removeItem(id, cb) {
-    xhr('DELETE', itemPath(id), undefined, function (err) {
-      if (!err) delete state.items[id];
+  function archiveItem(id, target, quantity, cb) {
+    var item = state.items[id];
+    if (!item || !canEdit(item) || (target &&
+        (target.id === id || !state.items[target.id] || !canEdit(target)))) {
+      return cb(new Error('Parcel no longer available for this operation'));
+    }
+    var updates = {};
+    var entry = {
+      parcel: item, reason: target ? 'merge' : 'remove',
+      by: state.meLogin, at: { '.sv': 'timestamp' }
+    };
+    if (target) {
+      entry.targetId = target.id;
+      entry.transferredQty = quantity;
+      updates['items/' + target.id + '/qty'] = { '.sv': { increment: quantity } };
+      updates['items/' + target.id + '/updated'] = { '.sv': 'timestamp' };
+    }
+    updates['archive/' + id] = entry;
+    updates['items/' + id] = null;
+    // One atomic write: never remove the source if archiving or merging fails.
+    xhr('PATCH', ROOT, updates, function (err) {
+      if (!err) {
+        if (target) target.qty = (Number(target.qty) || 0) + quantity;
+        delete state.items[id];
+      }
       cb(err);
     });
   }
+
+  function removeItem(id, cb) { archiveItem(id, null, 0, cb); }
 
   /* ==================== helpers ==================== */
   function toast(msg, kind) {
@@ -1100,15 +1124,10 @@
             onOk: function (close2) {
               close2();
               if (canEdit(same)) {
-                saveItem({
-                  id: same.id, sku: same.sku, loc: same.loc,
-                  qty: (Number(same.qty) || 0) + n, by: same.by,
-                  added: same.added, checked: same.checked || 0
-                }, function () {
-                  removeItem(it.id, function () {
-                    render();
-                    toast('Merged into ' + same.loc, 'good');
-                  });
+                archiveItem(it.id, same, n, function (err) {
+                  if (err) return toast('Could not merge — reload and try again', 'bad');
+                  render();
+                  toast('Merged into ' + same.loc, 'good');
                 });
               } else {
                 commit(n);
@@ -1128,14 +1147,14 @@
       title: 'Remove parcel?',
       sub: 'Added by ' + (it.by || '?'),
       lines: [['SKU', it.sku], ['Location', it.loc], ['Quantity', it.qty]],
-      okText: 'Remove',
+      okText: 'Archive',
       okClass: 'del',
       onOk: function (close) {
         removeItem(it.id, function (err) {
           close();
           if (err) return toast('Could not remove', 'bad');
           render();
-          toast('Removed');
+          toast('Moved to archive');
         });
       }
     });
@@ -1522,7 +1541,8 @@
   function enterApp() {
     state.me = findUser(state.meLogin) || { login: state.meLogin, xp: 0 };
     show('app');
-    loadAll(function () {
+    loadAll(function (err) {
+      if (err) return toast('Could not load parcels — reload to try again', 'bad');
       state.me = findUser(state.meLogin) || state.me;
       render();
     });

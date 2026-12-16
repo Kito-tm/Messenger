@@ -231,3 +231,13 @@ Projects**, каждый со своим Root Directory и своим адрес
   строкой) показываются как обычно, а пустой/оборванный ответ базы не стирает уже
   загруженный список.
 - Данные: `tallyplus/items/<id>` в той же Firebase-базе.
+
+### TallyPlus data retention
+
+Age only changes the warning badge; it does not expire parcels. Confirmed removals
+and merged source rows are saved under `tallyplus/archive/<parcelId>` in Firebase
+Realtime Database. Each archive entry includes the original parcel, actor, server
+time, and (for merges) the destination ID and transferred quantity. Archiving
+and changes to the active list are a single atomic update. To investigate older
+missing records, check historical database backups/exports; this archive does not
+recover records removed before its introduction.
