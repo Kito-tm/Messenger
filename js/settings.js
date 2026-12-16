@@ -137,18 +137,7 @@
         finally { ghPush.disabled = false; }
       });
 
-      $('set-reset').addEventListener('click', async () => {
-        if (!confirm('Сбросить всю базу Kitogram: аккаунты, переписки, группы и общий чат? Это необратимо.')) return;
-        if (!confirm('Точно? Все пользователи будут удалены.')) return;
-        try {
-          KG.toast('Сбрасываем базу…');
-          await KG.api.put('/', null);
-          ['people', 'accounts', 'media', 'inbox', 'messages', 'chats', 'status', 'typing', 'seen', 'users_txt', 'shared_backgrounds', 'users', 'groups'].forEach((k) => {
-            try { localStorage.removeItem(k); } catch (e) {}
-          });
-          setTimeout(() => { KG.Auth.clearSession(); location.reload(); }, 700);
-        } catch (e) { KG.toast('Не удалось сбросить базу', true); }
-      });
+
     }
   };
 

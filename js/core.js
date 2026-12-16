@@ -204,6 +204,10 @@ window.KG = (function () {
       return u;
     },
     async request(method, path, body, query, extraHeaders) {
+      // This database also contains data owned by TallyPlus.
+      if (method !== 'GET' && !String(path || '').split('/').some(Boolean)) {
+        throw new Error('Writes to the shared database root are not allowed');
+      }
       const headers = Object.assign({}, extraHeaders || {});
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       const res = await fetch(api.url(path, query), {
