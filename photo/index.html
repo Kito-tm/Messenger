@@ -159,7 +159,7 @@
     </div>
   </div>
   <div class="wrap">
-    <label class="upload" for="pick">＋ Загрузить фото или видео<span>можно сразу несколько</span></label>
+    <label class="upload" for="pick">＋ Загрузить фото или видео<span>можно сразу несколько · видео до 100 МБ</span></label>
     <input id="pick" type="file" accept="image/*,video/*" multiple>
     <div class="filters" id="filters">
       <button type="button" class="f on" data-f="all">Всё</button>
@@ -200,8 +200,9 @@
   var THUMB = 'photo/thumb';
   var SESS = 'kf_sess';            // «запомнить на этом телефоне»
   var MAXB64 = 5200000;            // ~3.9 МБ в бинарном виде, выше — сжимаем
-  var MAX_VIDEO_B64 = 10400000;    // ~7.8 МБ — предел для видео (браузер режет до 8 МБ)
-  var MAX_VIDEO_SEC = 60;          // длиннее — подскажем, что не влезет
+  var MAX_VIDEO = 100 * 1024 * 1024;
+  var VIDEO_CHUNK = 1024 * 1024;
+  function videoPath(login, id) { return 'photo/video/' + login + '/' + id; }
 
   var $ = function (id) { return document.getElementById(id); };
   var state = {
@@ -226,6 +227,10 @@
     var x = new XMLHttpRequest();
     try { x.open(method, DB + '/' + path + '.json', true); } catch (e) { return cb(e); }
     x.setRequestHeader('Content-Type', 'application/json');
+    var done = false, callback = cb;
+    cb = function (err, data) { if (!done) { done = true; callback(err, data); } };
+    x.timeout = 60000;
+    x.ontimeout = function () { cb(new Error('сервер не ответил вовремя')); };
     x.onreadystatechange = function () {
       if (x.readyState !== 4) return;
       if (x.status >= 200 && x.status < 300) {
@@ -462,12 +467,7 @@
       });
     };
 
-    if (isVideo) {
-      if (b64.length > MAX_VIDEO_B64) {
-        return cb(new Error('видео слишком большое (' + sizeStr(b64.length * 0.75) + '), предел ~7,5 МБ'));
-      }
-      return go(b64, false);
-    }
+    if (isVideo) return Photo.saveVideo(name, type, new Blob([decodePart(b64)], { type: type }), cb);
     if (b64.length > MAXB64) {
       Photo.shrink(dataURL, function (e2, small) {
         var mm = /^data:([^;]+);base64,(.*)$/.exec(small || '');
@@ -481,18 +481,79 @@
     }
   };
 
+  function decodePart(b64) {
+    var bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  Photo.saveVideo = function (name, type, file, cb, progress) {
+    var login = state.login;
+    if (!login) return cb(new Error('сначала войдите'));
+    if (!file.size || file.size > MAX_VIDEO) return cb(new Error('допустимый размер видео — до 100 МБ'));
+    var id = newId(), path = videoPath(login, id), offset = 0;
+    var count = Math.ceil(file.size / VIDEO_CHUNK);
+    var rec = { name: name, type: type, size: file.size, ts: Date.now(), kind: 'video', chunks: count };
+    function next() {
+      if (offset === file.size) {
+        return xhr('PUT', listPath(login, id), rec, function (err) {
+          // On a lost response the manifest may already be committed; don't delete its bytes.
+          if (err) return cb(err);
+          rec.id = id;
+          cb(null, rec);
+        });
+      }
+      var end = Math.min(offset + VIDEO_CHUNK, file.size);
+      function failed(err) { xhr('DELETE', path, undefined, function () { cb(err); }); }
+      Photo.dataURL(file.slice(offset, end, 'application/octet-stream'), function (err, data) {
+        if (err) return failed(err);
+        xhr('PUT', path + '/c' + (offset / VIDEO_CHUNK), data.split(',')[1], function (writeErr) {
+          if (writeErr) return failed(writeErr);
+          offset = end;
+          if (progress) progress(offset / file.size);
+          next();
+        });
+      });
+    }
+    next();
+  };
+
   Photo.remove = function (id, cb) {
     var login = state.login;
     if (!login) return cb(new Error('сначала войдите'));
-    xhr('DELETE', listPath(login, id), undefined, function (err) {
-      xhr('DELETE', thumbPath(login, id), undefined, function () { cb(err); });
-    });
+    var legacy = state.items.some(function (it) { return it.id === id && it.legacy; });
+    var updates = {};
+    updates[legacy ? 'list/' + id : 'list/' + login + '/' + id] = null;
+    updates[legacy ? 'thumb/' + id : 'thumb/' + login + '/' + id] = null;
+    if (!legacy) updates['video/' + login + '/' + id] = null;
+    xhr('PATCH', 'photo', updates, cb);
   };
 
   Photo.fetch = function (id, cb) {
     var login = state.login;
     if (!login) return cb(new Error('сначала войдите'));
-    xhr('GET', listPath(login, id), undefined, cb);
+    var legacy = state.items.some(function (it) { return it.id === id && it.legacy; });
+    xhr('GET', legacy ? LIST + '/' + id : listPath(login, id), undefined, function (err, rec) {
+      if (err || !rec || !rec.chunks) return cb(err, rec);
+      var count = Math.ceil(rec.size / VIDEO_CHUNK), parts = [];
+      if (!count || rec.size > MAX_VIDEO || rec.chunks !== count) return cb(new Error('неверные данные видео'));
+      function next() {
+        if (parts.length === count) {
+          rec.blob = new Blob(parts, { type: rec.type });
+          return cb(null, rec);
+        }
+        xhr('GET', videoPath(login, id) + '/c' + parts.length, undefined, function (readErr, data) {
+          if (readErr || typeof data !== 'string') return cb(readErr || new Error('часть видео отсутствует'));
+          try {
+            var part = decodePart(data);
+            if (part.length !== Math.min(VIDEO_CHUNK, rec.size - parts.length * VIDEO_CHUNK)) throw new Error('неверный размер части видео');
+            parts.push(part);
+          } catch (e) { return cb(e); }
+          next();
+        });
+      }
+      next();
+    });
   };
 
   /* ==================== отрисовка ==================== */
@@ -645,14 +706,10 @@
   }
 
   /* ==================== скачивание ==================== */
-  function saveFile(name, type, b64) {
-    var bin = atob(b64);
-    var len = bin.length;
-    var u8 = new Uint8Array(len);
-    for (var i = 0; i < len; i++) u8[i] = bin.charCodeAt(i);
+  function saveFile(name, type, b64, blob) {
     var url;
     try {
-      url = URL.createObjectURL(new Blob([u8], { type: type || 'image/jpeg' }));
+      url = URL.createObjectURL(blob || new Blob([decodePart(b64)], { type: type || 'image/jpeg' }));
     } catch (e) {
       url = 'data:' + (type || 'image/jpeg') + ';base64,' + b64;
     }
@@ -670,8 +727,8 @@
 
   function download(id, cb) {
     Photo.fetch(id, function (err, rec) {
-      if (err || !rec || !rec.data) { toast('Не удалось скачать — проверьте связь'); if (cb) cb(err); return; }
-      saveFile(rec.name, rec.type, rec.data);
+      if (err || !rec || (!rec.data && !rec.blob)) { toast('Не удалось скачать — проверьте связь'); if (cb) cb(err); return; }
+      saveFile(rec.name, rec.type, rec.data, rec.blob);
       if (cb) cb(null, rec);
     });
   }
@@ -691,7 +748,13 @@
     var close = document.createElement('button');
     close.className = 'link';
     close.textContent = 'Закрыть';
-    close.addEventListener('click', function () { document.body.removeChild(box); viewer = null; });
+    var mediaUrl;
+    function closeViewer() {
+      if (mediaUrl) URL.revokeObjectURL(mediaUrl);
+      if (box.parentNode) box.parentNode.removeChild(box);
+      viewer = null;
+    }
+    close.addEventListener('click', closeViewer);
     head.appendChild(title);
     head.appendChild(close);
 
@@ -707,7 +770,7 @@
     var b2 = document.createElement('button');
     b2.className = 'danger';
     b2.textContent = 'Удалить';
-    b2.addEventListener('click', function () { removeOne(it, function () { if (box.parentNode) document.body.removeChild(box); viewer = null; }); });
+    b2.addEventListener('click', function () { removeOne(it, closeViewer); });
     foot.appendChild(b1);
     foot.appendChild(b2);
 
@@ -718,15 +781,16 @@
     viewer = box;
 
     Photo.fetch(id, function (err, rec) {
+      if (!box.parentNode) return;
       body.innerHTML = '';
-      if (err || !rec || !rec.data) {
+      if (err || !rec || (!rec.data && !rec.blob)) {
         var e = document.createElement('div');
         e.className = 'note';
         e.textContent = 'Не удалось открыть файл.';
         body.appendChild(e);
         return;
       }
-      var src = 'data:' + (rec.type || 'image/jpeg') + ';base64,' + rec.data;
+      var src = rec.blob ? (mediaUrl = URL.createObjectURL(rec.blob)) : 'data:' + (rec.type || 'image/jpeg') + ';base64,' + rec.data;
       var isVideo = rec.kind === 'video' || String(rec.type || '').indexOf('video/') === 0;
 
       if (isVideo) {
@@ -769,29 +833,36 @@
     var step = function () {
       if (i >= list.length) return finish();
       var f = list[i];
-      var isVid = String(f.type || '').indexOf('video/') === 0;
-      $('prog').textContent = 'Загружаю ' + (i + 1) + ' из ' + list.length + ' · ' + (f.name || (isVid ? 'видео' : 'фото'));
-      $('bar').style.width = Math.round((i / list.length) * 100) + '%';
-      Photo.dataURL(f, function (e, dataURL) {
-        if (e) { fail.push(f.name); i++; return step(); }
-        Photo.save(f.name || (String(f.type || '').indexOf('video/') === 0 ? 'видео' : 'фото'), dataURL, function (e2, item) {
-          if (e2) { fail.push((f.name || 'файл') + ' (' + e2.message + ')'); }
-          else { ok++; state.items.push(item); renderGrid(); }
-          i++;
-          step();
-        });
+      var type = String(f.type || '');
+      if (!type) {
+        var ext = /\.(mp4|m4v|webm|mov)$/i.exec(f.name || '');
+        if (ext) type = { mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime' }[ext[1].toLowerCase()];
+      }
+      var isVid = type.indexOf('video/') === 0;
+      var label = 'Загружаю ' + (i + 1) + ' из ' + list.length + ' · ' + (f.name || (isVid ? 'видео' : 'фото'));
+      function progress(fraction) {
+        $('prog').textContent = label + (isVid ? ' · ' + Math.round(fraction * 100) + '%' : '');
+        $('bar').style.width = Math.round(((i + fraction) / list.length) * 100) + '%';
+      }
+      function done(err, item) {
+        if (err) fail.push((f.name || 'файл') + ' (' + err.message + ')');
+        else { ok++; state.items.push(item); renderGrid(); }
+        i++;
+        step();
+      }
+      progress(0);
+      if (isVid) return Photo.saveVideo(f.name || 'видео', type, f, done, progress);
+      Photo.dataURL(f, function (err, dataURL) {
+        if (err) return done(err);
+        Photo.save(f.name || 'фото', dataURL, done);
       });
     };
     var finish = function () {
       state.busy = false;
       $('bar').style.width = '100%';
-      $('prog').innerHTML = ok
-        ? '<span class="ok">Загружено: ' + ok + (fail.length ? ', с ошибкой: ' + fail.length : '') + '</span>'
-        : 'Не получилось: ' + fail.join(', ');
-      setTimeout(function () {
-        $('barwrap').classList.add('hidden');
-        $('prog').textContent = '';
-      }, 1800);
+      $('prog').textContent = (ok ? 'Загружено: ' + ok : '') +
+        (fail.length ? (ok ? ' · ' : '') + 'Не получилось: ' + fail.join(', ') : '');
+      $('barwrap').classList.add('hidden');
       loadList();
     };
     step();
@@ -818,6 +889,7 @@
   }
 
   function logout(auto) {
+    if (state.busy) { if (!auto) toast("Дождитесь окончания загрузки"); return; }
     Auth.forget();
     Idle.stop();
     /* аккаунт НЕ забываем: иначе следующий вход создал бы запись заново
@@ -917,6 +989,7 @@
     },
 
     expire: function () {
+      if (state.busy) return;
       Idle.stop();
       logout(true);
     }
