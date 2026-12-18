@@ -487,6 +487,21 @@
     return bytes;
   }
 
+  // Retry the same PUT so a lost response cannot create duplicate chunks.
+  function putVideoPart(path, value, cb) {
+    var attempt = 0;
+    function send() {
+      xhr('PUT', path, value, function (err) {
+        if (err && attempt < 4 && !/сервер ответил 4(?!08|29)\d\d/.test(err.message)) {
+          setTimeout(send, 1000 * Math.pow(2, attempt++));
+        } else {
+          cb(err);
+        }
+      });
+    }
+    send();
+  }
+
   Photo.saveVideo = function (name, type, file, cb, progress) {
     var login = state.login;
     if (!login) return cb(new Error('сначала войдите'));
@@ -496,7 +511,7 @@
     var rec = { name: name, type: type, size: file.size, ts: Date.now(), kind: 'video', chunks: count };
     function next() {
       if (offset === file.size) {
-        return xhr('PUT', listPath(login, id), rec, function (err) {
+        return putVideoPart(listPath(login, id), rec, function (err) {
           // On a lost response the manifest may already be committed; don't delete its bytes.
           if (err) return cb(err);
           rec.id = id;
@@ -507,7 +522,7 @@
       function failed(err) { xhr('DELETE', path, undefined, function () { cb(err); }); }
       Photo.dataURL(file.slice(offset, end, 'application/octet-stream'), function (err, data) {
         if (err) return failed(err);
-        xhr('PUT', path + '/c' + (offset / VIDEO_CHUNK), data.split(',')[1], function (writeErr) {
+        putVideoPart(path + '/c' + (offset / VIDEO_CHUNK), data.split(',')[1], function (writeErr) {
           if (writeErr) return failed(writeErr);
           offset = end;
           if (progress) progress(offset / file.size);
